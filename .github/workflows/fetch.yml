@@ -17,7 +17,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -43,9 +43,8 @@ jobs:
             const prev = JSON.parse(fs.readFileSync('snapshot.json', 'utf8'));
             if (prev.fetched) prevCut = cutOf(Date.parse(prev.fetched));
           } catch (e) {}
-
           if (process.env.FORCE !== 'true' && prevCut === nowCut) {
-            console.log('Снимок для среза ' + label(nowCut) + ' МСК уже есть — пропуск, сайт не трогаем');
+            console.log('Снимок для среза ' + label(nowCut) + ' МСК уже есть — пропуск');
             setOut('changed', 'false');
             process.exit(0);
           }
@@ -93,6 +92,8 @@ jobs:
               stepInfo[id] = {
                 total: st.length,
                 solved: st.filter(s => s.solved === true).length,
+                direct: st.filter(s => s.parent === id).length,
+                directSolved: st.filter(s => s.parent === id && s.solved === true).length,
                 refuted: st.filter(s => s.refuted === true).length,
                 blocked: st.filter(s => s.blocked === true).length,
                 reductions: new Set(st.map(s => s.reduction).filter(Boolean)).size
@@ -104,21 +105,17 @@ jobs:
           const out = {
             fetched: new Date().toISOString(),
             cut: new Date(nowCut).toISOString(),
-            stats,
-            byOutcome: solved.byOutcome || {},
-            count: solved.count || rows.length,
+            stats, byOutcome: solved.byOutcome || {}, count: solved.count || rows.length,
             recordKeys: [...keys],
             prizes: [...pmap.values()].map(x => ({
               id: x.id, title: String(x.title || '').slice(0, 160), prize: x.prize,
-              difficulty: x.difficulty, kind: x.kind, source: x.source
-            })),
-            stepInfo, stepKeys, stepNote,
-            physics,
+              difficulty: x.difficulty, kind: x.kind, source: x.source })),
+            stepInfo, stepKeys, stepNote, physics,
             solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
           };
           fs.writeFileSync('snapshot.json', JSON.stringify(out));
           setOut('changed', 'true');
-          console.log('records', out.solved.length, 'prizes', out.prizes.length, 'boards', Object.keys(stepInfo).length);
+          console.log('records', out.solved.length, 'prizes', out.prizes.length, 'steps', Object.keys(stepInfo).length);
           EOF
           node fetch.mjs
       - name: publish
