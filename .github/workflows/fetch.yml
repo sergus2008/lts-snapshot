@@ -2,55 +2,105 @@ name: snapshot
 on:
   schedule:
     - cron: '5 21 * * *'
+    - cron: '5 23 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Игнорировать проверку свежести'
+        type: boolean
+        default: false
 permissions:
   contents: write
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '24'
       - name: fetch
+        id: fetch
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
           cat > fetch.mjs <<'EOF'
           import fs from 'fs';
           const B = 'https://lefttosolve.com';
+          const MOS = 3 * 3600 * 1000;
           const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const get = async (u, tries = 4, timeoutMs = 60000) => {
+          const setOut = (k, v) => { if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, k + '=' + v + '\n'); };
+          const cutOf = ts => { const d = new Date(ts + MOS); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - MOS; };
+          const label = ts => new Date(ts + MOS).toISOString().slice(0, 16).replace('T', ' ');
+
+          const nowCut = cutOf(Date.now());
+          let prevCut = null;
+          try {
+            const prev = JSON.parse(fs.readFileSync('snapshot.json', 'utf8'));
+            if (prev.fetched) prevCut = cutOf(Date.parse(prev.fetched));
+          } catch (e) {}
+
+          if (process.env.FORCE !== 'true' && prevCut === nowCut) {
+            console.log('Снимок для среза ' + label(nowCut) + ' МСК уже есть — пропуск, сайт не трогаем');
+            setOut('changed', 'false');
+            process.exit(0);
+          }
+          console.log('Нужен снимок для среза ' + label(nowCut) + ' МСК');
+
+          const get = async (u, tries = 4) => {
             for (let k = 1; k <= tries; k++) {
-              const ctrl = new AbortController();
-              const t = setTimeout(() => ctrl.abort(), timeoutMs);
               try {
-                const r = await fetch(u, { headers: { 'User-Agent': 'lts-snapshot' }, signal: ctrl.signal });
-                clearTimeout(t);
+                const r = await fetch(u, { headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(180000) });
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return await r.json();
-              } catch (e) {
-                clearTimeout(t);
-                if (k === tries) throw e;
-                await sleep(3000 * k);
-              }
+              } catch (e) { if (k === tries) throw e; await sleep(5000 * k); }
             }
           };
-          const stats  = await get(B + '/api/stats');
-          const solved = await get(B + '/api/solved');
-          const pz     = await get(B + '/api/problems?sort=prize&limit=200');
+
+          const stats  = await get(B + '/api/stats', 6);
+          const solved = await get(B + '/api/solved', 8);
+          const pz     = await get(B + '/api/problems?sort=prize&limit=200', 4);
           let mil = { items: [] };
           try { mil = await get(B + '/api/problems?source=' + encodeURIComponent('Millennium Prize') + '&limit=100', 2); } catch (e) {}
+
+          let physics = { count: 0, problems: [] };
+          try { physics = await get(B + '/api/physics', 2); } catch (e) {}
+          console.log('physics count', physics.count);
+          if (physics.count > 0) console.log('FIRST PROBLEM', JSON.stringify(physics.problems[0]));
+
           const rows = solved.solved || [];
           const keys = new Set();
           for (const r of rows) Object.keys(r).forEach(k => keys.add(k));
+
           const pmap = new Map();
           for (const it of (pz.items || [])) if (it.prize) pmap.set(it.id, it);
           for (const it of (mil.items || [])) {
             const prev = pmap.get(it.id);
             pmap.set(it.id, Object.assign({}, it, { prize: it.prize || (prev && prev.prize) || 'Clay $1,000,000' }));
           }
+
+          const stepInfo = {};
+          let boardKeys = '', boardNote = '';
+          for (const id of pmap.keys()) {
+            try {
+              const b = await get(B + '/api/desk/board?problem=' + encodeURIComponent(id), 1);
+              if (!boardKeys) boardKeys = Object.keys(b).join(',');
+              const arr = Array.isArray(b.board) ? b.board : (Array.isArray(b.items) ? b.items : (Array.isArray(b.subgoals) ? b.subgoals : null));
+              if (arr && arr.length) {
+                const done = arr.filter(x => /done|proved|solved|closed/i.test(String(x.status || x.state || x.s || ''))).length;
+                stepInfo[id] = { total: arr.length, done };
+              }
+            } catch (e) { if (!boardNote) boardNote = String(e.message).slice(0, 60); }
+            await sleep(2000);
+          }
+
           const out = {
             fetched: new Date().toISOString(),
+            cut: new Date(nowCut).toISOString(),
             stats,
             byOutcome: solved.byOutcome || {},
             count: solved.count || rows.length,
@@ -59,17 +109,24 @@ jobs:
               id: x.id, title: String(x.title || '').slice(0, 160), prize: x.prize,
               difficulty: x.difficulty, kind: x.kind, source: x.source
             })),
+            stepInfo, boardKeys, boardNote,
+            physics,
             solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
           };
           fs.writeFileSync('snapshot.json', JSON.stringify(out));
-          console.log('records', out.solved.length, 'prizes', out.prizes.length);
+          setOut('changed', 'true');
+          console.log('records', out.solved.length, 'prizes', out.prizes.length, 'boards', Object.keys(stepInfo).length);
           EOF
           node fetch.mjs
       - name: publish
+        if: steps.fetch.outputs.changed == 'true'
         run: |
           git config user.name "snapshot-bot"
           git config user.email "actions@users.noreply.github.com"
+          git fetch origin main --depth=1
           git checkout --orphan snap
+          git checkout FETCH_HEAD -- .github
+          rm -f fetch.mjs
           git add -A
           git commit -m "snapshot $(date -u +%F)"
           git push -f origin snap:main
