@@ -84,17 +84,20 @@ jobs:
           }
 
           const stepInfo = {};
-          let boardKeys = '', boardNote = '';
+          let stepKeys = '', stepNote = '';
           for (const id of pmap.keys()) {
             try {
-              const b = await get(B + '/api/desk/board?problem=' + encodeURIComponent(id), 1);
-              if (!boardKeys) boardKeys = Object.keys(b).join(',');
-              const arr = Array.isArray(b.board) ? b.board : (Array.isArray(b.items) ? b.items : (Array.isArray(b.subgoals) ? b.subgoals : null));
-              if (arr && arr.length) {
-                const done = arr.filter(x => /done|proved|solved|closed/i.test(String(x.status || x.state || x.s || ''))).length;
-                stepInfo[id] = { total: arr.length, done };
-              }
-            } catch (e) { if (!boardNote) boardNote = String(e.message).slice(0, 60); }
+              const one = await get(B + '/api/problems/' + encodeURIComponent(id), 2);
+              if (!stepKeys) stepKeys = Object.keys(one).join(',');
+              const st = Array.isArray(one.steps) ? one.steps : [];
+              stepInfo[id] = {
+                total: st.length,
+                solved: st.filter(s => s.solved === true).length,
+                refuted: st.filter(s => s.refuted === true).length,
+                blocked: st.filter(s => s.blocked === true).length,
+                reductions: new Set(st.map(s => s.reduction).filter(Boolean)).size
+              };
+            } catch (e) { if (!stepNote) stepNote = String(e.message).slice(0, 60); }
             await sleep(2000);
           }
 
@@ -109,7 +112,7 @@ jobs:
               id: x.id, title: String(x.title || '').slice(0, 160), prize: x.prize,
               difficulty: x.difficulty, kind: x.kind, source: x.source
             })),
-            stepInfo, boardKeys, boardNote,
+            stepInfo, stepKeys, stepNote,
             physics,
             solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
           };
