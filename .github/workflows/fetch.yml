@@ -1,0 +1,188 @@
+name: snapshot
+on:
+  schedule:
+    - cron: '5 21 * * *'
+    - cron: '35 21 * * *'
+    - cron: '5 22 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Игнорировать проверку свежести'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: fetch
+        id: fetch
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          cat > fetch.mjs <<'EOF'
+          import fs from 'fs';
+          const B = 'https://lefttosolve.com';
+          const REPO = process.env.GITHUB_REPOSITORY;
+          const MOS = 3 * 3600 * 1000;
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const setOut = (k, v) => { if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, k + '=' + v + '\n'); };
+          const cutOf = ts => { const d = new Date(ts + MOS); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - MOS; };
+          const label = ts => new Date(ts + MOS).toISOString().slice(0, 16).replace('T', ' ');
+          const rootOf = id => { const s = id.split('.'); const i = s.findIndex(x => /^R\d+$/.test(x)); return i > 0 ? s.slice(0, i).join('.') : id; };
+
+          const nowCut = cutOf(Date.now());
+          const cutIso = new Date(nowCut).toISOString();
+          if (process.env.FORCE !== 'true') {
+            let prev = null;
+            try {
+              const r = await fetch('https://raw.githubusercontent.com/' + REPO + '/data/cut.txt?t=' + Date.now(),
+                { headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(60000) });
+              if (r.ok) prev = (await r.text()).trim();
+            } catch (e) {}
+            if (prev === cutIso) {
+              console.log('Срез ' + label(nowCut) + ' МСК уже собран — пропуск. Для пересборки запусти с force.');
+              setOut('changed', 'false');
+              process.exit(0);
+            }
+          }
+          console.log('Собираем срез ' + label(nowCut) + ' МСК');
+
+          const get = async (u, tries = 4) => {
+            for (let k = 1; k <= tries; k++) {
+              try {
+                const r = await fetch(u, { headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(180000) });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return await r.json();
+              } catch (e) { if (k === tries) throw e; await sleep(5000 * k); }
+            }
+          };
+
+          const stats  = await get(B + '/api/stats', 6);
+          const solved = await get(B + '/api/solved', 8);
+          const pz     = await get(B + '/api/problems?sort=prize&limit=200', 4);
+          let mil = { items: [] };
+          try { mil = await get(B + '/api/problems?source=' + encodeURIComponent('Millennium Prize') + '&limit=100', 2); } catch (e) {}
+
+          const trim = (arr, base) => {
+            const many = arr.length;
+            const whyLen = many > 3000 ? 0 : (many > 1200 ? 260 : 700);
+            const noteLen = many > 3000 ? 0 : 420;
+            const cut = (s, n) => { const t = String(s || ''); return n && t.length > n ? t.slice(0, n) + '…' : (n ? t : ''); };
+            return arr.map(p => {
+              const res = Array.isArray(p.results) ? p.results : [];
+              const rev = Array.isArray(p.reviews) ? p.reviews : [];
+              const hot = res.length > 0 || rev.length > 0;
+              return { id: p.id, title: String(p.title || '').slice(0, 200),
+                fields: Array.isArray(p.fields) ? p.fields.slice(0, 6) : [],
+                verify: p.verify || '', status: p.status || '',
+                proposer: p.proposer || '', year: p.year || null,
+                authors: Array.isArray(p.authors) ? p.authors.slice(0, 6) : [],
+                refs: Array.isArray(p.references) ? p.references.length : 0,
+                nres: res.length, nrev: rev.length,
+                why: hot ? cut(p.why_open, 900) : cut(p.why_open, whyLen),
+                note: hot ? cut(p.verify_note, 600) : cut(p.verify_note, noteLen),
+                quantity: cut(p.quantity, 420), plain: cut(p.plain_statement, 500),
+                results: res.slice(0, 5).map(r => ({ date: r.date || '', outcome: r.outcome || '',
+                  by: Array.isArray(r.by) ? r.by : (r.by ? [r.by] : []),
+                  summary: String(r.summary || '').slice(0, 320), pr: r.pr ?? null,
+                  path: r.path || '', commit: r.commit || '' })),
+                reviews: rev.slice(0, 2),
+                url: p.url || (base + p.id) };
+            });
+          };
+
+          let phRaw = { count: 0, problems: [] }, phNote = '';
+          try { phRaw = await get(B + '/api/physics', 3); }
+          catch (e) { phNote = String(e.message).slice(0, 80); }
+          const phProblems = trim(Array.isArray(phRaw.problems) ? phRaw.problems : [], 'https://lefttosolve.com/physics/p/');
+
+          let bioRaw = { count: 0, problems: [] }, bioNote = '';
+          try { bioRaw = await get(B + '/api/biology', 3); }
+          catch (e) { bioNote = String(e.message).slice(0, 80); }
+          const bioProblems = trim(Array.isArray(bioRaw.problems) ? bioRaw.problems : [], 'https://lefttosolve.com/biology/p/');
+
+          console.log('physics', phRaw.count, 'собрано', phProblems.length, 'note', phNote || 'нет');
+          console.log('biology', bioRaw.count, 'собрано', bioProblems.length, 'note', bioNote || 'нет');
+          const bioHot = bioProblems.filter(p => p.nres > 0);
+          console.log('biology с результатами', bioHot.length);
+          if (bioHot.length) console.log('BIO RESULT', JSON.stringify(bioHot[0]).slice(0, 3000));
+
+          const rows = solved.solved || [];
+          const pmap = new Map();
+          for (const it of (pz.items || [])) if (it.prize) pmap.set(it.id, it);
+          for (const it of (mil.items || [])) {
+            const prev = pmap.get(it.id);
+            pmap.set(it.id, Object.assign({}, it, { prize: it.prize || (prev && prev.prize) || 'Clay $1,000,000' }));
+          }
+          const prizeIds = [...pmap.keys()];
+          const targets = new Set(prizeIds);
+          for (const r of rows) {
+            const id = r.problem_id ?? r.i; if (!id) continue;
+            if (!prizeIds.some(p => id === p || id.startsWith(p + '.'))) continue;
+            targets.add(rootOf(id));
+          }
+
+          const num = s => parseInt(String(s).replace(/,/g, ''), 10) || 0;
+          const stepInfo = {};
+          let stepNote = '';
+          for (const id of targets) {
+            try {
+              const r = await fetch(B + '/p/' + encodeURIComponent(id), {
+                headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(60000) });
+              if (!r.ok) throw new Error('HTTP ' + r.status);
+              const html = await r.text();
+              const rawName = (html.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '';
+              const name = rawName.replace(/\s*·\s*Left to Solve\s*$/i, '').replace(/\s+/g, ' ').trim();
+              const text = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
+              const re = /Reduction R(\d+)\s+([\d,]+)\s*hypotheses(?:\s*·\s*([\d,]+)\s*proved)?/g;
+              const marks = []; let m;
+              while ((m = re.exec(text))) marks.push({ r: +m[1], hyp: num(m[2]), proved: m[3] ? num(m[3]) : 0, at: m.index });
+              let total = 0, direct = 0, proved = 0;
+              for (let i = 0; i < marks.length; i++) {
+                const seg = text.slice(marks[i].at, i + 1 < marks.length ? marks[i + 1].at : text.length);
+                const ds = [...seg.matchAll(/Explore\s+([\d,]+)\s*descendants/g)].map(x => num(x[1]));
+                total += marks[i].hyp + ds.reduce((a, b) => a + b, 0);
+                direct += marks[i].hyp; proved += marks[i].proved;
+              }
+              stepInfo[id] = { total, direct, proved, reductions: marks.length, name };
+            } catch (e) { if (!stepNote) stepNote = id + ': ' + String(e.message).slice(0, 50); }
+            await sleep(1200);
+          }
+
+          fs.writeFileSync('snapshot.json', JSON.stringify({
+            fetched: new Date().toISOString(), cut: cutIso,
+            stats, byOutcome: solved.byOutcome || {}, count: solved.count || rows.length,
+            prizes: [...pmap.values()].map(x => ({ id: x.id, title: String(x.title || '').slice(0, 160),
+              prize: x.prize, difficulty: x.difficulty, kind: x.kind, source: x.source })),
+            stepInfo, stepNote,
+            physics: { count: phRaw.count ?? phProblems.length, problems: phProblems, note: phNote },
+            biology: { count: bioRaw.count ?? bioProblems.length, problems: bioProblems, note: bioNote },
+            solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
+          }));
+          fs.writeFileSync('cut.txt', cutIso);
+          setOut('changed', 'true');
+          console.log('records', rows.length, 'целей', targets.size,
+            'с шагами', Object.values(stepInfo).filter(x => x.total > 0).length);
+          EOF
+          node fetch.mjs
+      - name: publish
+        if: steps.fetch.outputs.changed == 'true'
+        run: |
+          git config user.name "snapshot-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan snapdata
+          git rm -rf --cached . >/dev/null
+          git add snapshot.json cut.txt
+          git commit -m "snapshot $(date -u +%F)"
+          git push -f origin snapdata:data
