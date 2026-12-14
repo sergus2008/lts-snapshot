@@ -159,7 +159,28 @@ jobs:
             } catch (e) { if (!stepNote) stepNote = id + ': ' + String(e.message).slice(0, 50); }
             await sleep(1200);
           }
-
+          const cnt = { open:0, known:0, warmup:0, pending:0, misstated:0, step:0, other:0, total:0 };
+          for (const r of rows) {
+            const o = r.outcome ?? r.o;
+            const isStep = !!(r.step ?? r.s);
+            const k = ['open','known','warmup','pending','misstated','step'].includes(o) ? o : (isStep ? 'step' : 'other');
+            cnt[k]++; cnt.total++;
+          }
+          let hist = [];
+          try {
+            const hr = await fetch('https://raw.githubusercontent.com/' + REPO + '/data/history.json?t=' + Date.now(),
+              { headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(60000) });
+            if (hr.ok) hist = await hr.json();
+          } catch (e) {}
+          if (!Array.isArray(hist)) hist = [];
+          hist = hist.filter(h => h && h.cut !== cutIso)
+            .concat([{ cut: cutIso, at: new Date().toISOString(), counts: cnt,
+              solvedToday: stats.solvedToday ?? null, claimsToday: stats.claimsToday ?? null }])
+            .sort((a,b) => String(a.cut).localeCompare(String(b.cut)));
+          if (hist.length > 500) hist = hist.slice(-500);
+          fs.writeFileSync('history.json', JSON.stringify(hist));
+          console.log('history точек', hist.length);
+          
           fs.writeFileSync('snapshot.json', JSON.stringify({
             fetched: new Date().toISOString(), cut: cutIso,
             stats, byOutcome: solved.byOutcome || {}, count: solved.count || rows.length,
@@ -168,6 +189,7 @@ jobs:
             stepInfo, stepNote,
             physics: { count: phRaw.count ?? phProblems.length, problems: phProblems, note: phNote },
             biology: { count: bioRaw.count ?? bioProblems.length, problems: bioProblems, note: bioNote },
+            history: hist,
             solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
           }));
           fs.writeFileSync('cut.txt', cutIso);
@@ -183,6 +205,6 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git checkout --orphan snapdata
           git rm -rf --cached . >/dev/null
-          git add snapshot.json cut.txt
+          git add snapshot.json cut.txt history.json
           git commit -m "snapshot $(date -u +%F)"
           git push -f origin snapdata:data
