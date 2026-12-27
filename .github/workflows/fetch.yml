@@ -2,8 +2,6 @@ name: snapshot
 on:
   schedule:
     - cron: '5 21 * * *'
-    - cron: '35 21 * * *'
-    - cron: '5 22 * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -38,7 +36,7 @@ jobs:
           const setOut = (k, v) => { if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, k + '=' + v + '\n'); };
           const cutOf = ts => { const d = new Date(ts + MOS); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - MOS; };
           const label = ts => new Date(ts + MOS).toISOString().slice(0, 16).replace('T', ' ');
-          const rootOf = id => { const s = id.split('.'); const i = s.findIndex(x => /^R\d+$/.test(x)); return i > 0 ? s.slice(0, i).join('.') : id; };
+          const rootOf = id => { const s = String(id).split('.'); const i = s.findIndex(x => /^R\d+$/.test(x)); return i > 0 ? s.slice(0, i).join('.') : id; };
 
           const nowCut = cutOf(Date.now());
           const cutIso = new Date(nowCut).toISOString();
@@ -51,8 +49,7 @@ jobs:
             } catch (e) {}
             if (prev === cutIso) {
               console.log('Срез ' + label(nowCut) + ' МСК уже собран — пропуск. Для пересборки запусти с force.');
-              setOut('changed', 'false');
-              process.exit(0);
+              setOut('changed', 'false'); process.exit(0);
             }
           }
           console.log('Собираем срез ' + label(nowCut) + ' МСК');
@@ -63,7 +60,7 @@ jobs:
                 const r = await fetch(u, { headers: { 'User-Agent': 'lts-snapshot' }, signal: AbortSignal.timeout(180000) });
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return await r.json();
-              } catch (e) { if (k === tries) throw e; await sleep(5000 * k); }
+              } catch (e) { if (k === tries) throw e; await sleep(4000 * k); }
             }
           };
 
@@ -73,16 +70,16 @@ jobs:
           let mil = { items: [] };
           try { mil = await get(B + '/api/problems?source=' + encodeURIComponent('Millennium Prize') + '&limit=100', 2); } catch (e) {}
 
+          const cut = (s, n) => { const t = String(s || ''); return n && t.length > n ? t.slice(0, n) + '…' : (n ? t : ''); };
           const trim = (arr, base) => {
             const many = arr.length;
-            const whyLen = many > 3000 ? 0 : (many > 1200 ? 260 : 700);
-            const noteLen = many > 3000 ? 0 : 420;
-            const cut = (s, n) => { const t = String(s || ''); return n && t.length > n ? t.slice(0, n) + '…' : (n ? t : ''); };
+            const whyLen = many > 2500 ? 240 : 700;
+            const noteLen = many > 2500 ? 260 : 460;
             return arr.map(p => {
               const res = Array.isArray(p.results) ? p.results : [];
               const rev = Array.isArray(p.reviews) ? p.reviews : [];
               const hot = res.length > 0 || rev.length > 0;
-              return { id: p.id, title: String(p.title || '').slice(0, 200),
+              const o = { id: p.id, title: String(p.title || '').slice(0, 220),
                 fields: Array.isArray(p.fields) ? p.fields.slice(0, 6) : [],
                 verify: p.verify || '', status: p.status || '',
                 proposer: p.proposer || '', year: p.year || null,
@@ -90,32 +87,36 @@ jobs:
                 refs: Array.isArray(p.references) ? p.references.length : 0,
                 nres: res.length, nrev: rev.length,
                 why: hot ? cut(p.why_open, 900) : cut(p.why_open, whyLen),
-                note: hot ? cut(p.verify_note, 600) : cut(p.verify_note, noteLen),
-                quantity: cut(p.quantity, 420), plain: cut(p.plain_statement, 500),
+                note: hot ? cut(p.verify_note, 700) : cut(p.verify_note, noteLen),
+                quantity: cut(p.quantity, 460), plain: cut(p.plain_statement, 520),
                 results: res.slice(0, 5).map(r => ({ date: r.date || '', outcome: r.outcome || '',
                   by: Array.isArray(r.by) ? r.by : (r.by ? [r.by] : []),
-                  summary: String(r.summary || '').slice(0, 320), pr: r.pr ?? null,
-                  path: r.path || '', commit: r.commit || '' })),
-                reviews: rev.slice(0, 2),
+                  summary: String(r.summary || '').slice(0, 320), pr: r.pr ?? null })),
                 url: p.url || (base + p.id) };
+              for (const k of ['difficulty','source','statement_status','checker_ready','within_reach','statement','checker'])
+                if (p[k] !== undefined && p[k] !== null && typeof p[k] !== 'object') o[k] = p[k];
+              return o;
             });
           };
 
-          let phRaw = { count: 0, problems: [] }, phNote = '';
-          try { phRaw = await get(B + '/api/physics', 3); }
-          catch (e) { phNote = String(e.message).slice(0, 80); }
-          const phProblems = trim(Array.isArray(phRaw.problems) ? phRaw.problems : [], 'https://lefttosolve.com/physics/p/');
+          const section = async (paths, base) => {
+            for (const p of paths) {
+              try {
+                const j = await get(B + p, 2);
+                const arr = Array.isArray(j.problems) ? j.problems : [];
+                if (arr.length || Number(j.count) > 0)
+                  return { count: Number(j.count) || arr.length, problems: trim(arr, base), via: p, note: '' };
+              } catch (e) { var last = String(e.message).slice(0, 60); }
+            }
+            return { count: 0, problems: [], via: null, note: last || 'раздел не найден' };
+          };
 
-          let bioRaw = { count: 0, problems: [] }, bioNote = '';
-          try { bioRaw = await get(B + '/api/biology', 3); }
-          catch (e) { bioNote = String(e.message).slice(0, 80); }
-          const bioProblems = trim(Array.isArray(bioRaw.problems) ? bioRaw.problems : [], 'https://lefttosolve.com/biology/p/');
-
-          console.log('physics', phRaw.count, 'собрано', phProblems.length, 'note', phNote || 'нет');
-          console.log('biology', bioRaw.count, 'собрано', bioProblems.length, 'note', bioNote || 'нет');
-          const bioHot = bioProblems.filter(p => p.nres > 0);
-          console.log('biology с результатами', bioHot.length);
-          if (bioHot.length) console.log('BIO RESULT', JSON.stringify(bioHot[0]).slice(0, 3000));
+          const physics   = await section(['/api/physics'], 'https://lefttosolve.com/physics/p/');
+          const biology   = await section(['/api/biology'], 'https://lefttosolve.com/biology/p/');
+          const cs        = await section(['/api/cs', '/api/computer-science'], 'https://lefttosolve.com/cs/p/');
+          const chemistry = await section(['/api/chemistry'], 'https://lefttosolve.com/chemistry/p/');
+          for (const [k, s] of Object.entries({ physics, biology, cs, chemistry }))
+            console.log(k, s.count, 'собрано', s.problems.length, 'via', s.via || '—', 'note', s.note || 'нет');
 
           const rows = solved.solved || [];
           const pmap = new Map();
@@ -147,23 +148,21 @@ jobs:
                 .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
               const re = /Reduction R(\d+)\s+([\d,]+)\s*hypotheses(?:\s*·\s*([\d,]+)\s*proved)?/g;
               const marks = []; let m;
-              while ((m = re.exec(text))) marks.push({ r: +m[1], hyp: num(m[2]), proved: m[3] ? num(m[3]) : 0, at: m.index });
-              let total = 0, direct = 0, proved = 0;
+              while ((m = re.exec(text))) marks.push({ hyp: num(m[2]), proved: m[3] ? num(m[3]) : 0, at: m.index });
+              let total = 0;
               for (let i = 0; i < marks.length; i++) {
                 const seg = text.slice(marks[i].at, i + 1 < marks.length ? marks[i + 1].at : text.length);
-                const ds = [...seg.matchAll(/Explore\s+([\d,]+)\s*descendants/g)].map(x => num(x[1]));
-                total += marks[i].hyp + ds.reduce((a, b) => a + b, 0);
-                direct += marks[i].hyp; proved += marks[i].proved;
+                total += marks[i].hyp + [...seg.matchAll(/Explore\s+([\d,]+)\s*descendants/g)].reduce((a, x) => a + num(x[1]), 0);
               }
-              stepInfo[id] = { total, direct, proved, reductions: marks.length, name };
-            } catch (e) { if (!stepNote) stepNote = id + ': ' + String(e.message).slice(0, 50); }
-            await sleep(1200);
+              stepInfo[id] = { total, reductions: marks.length, name };
+            } catch (e) { if (!stepNote) stepNote = id + ': ' + String(e.message).slice(0, 40); }
+            await sleep(1100);
           }
+
           const cnt = { open:0, known:0, warmup:0, pending:0, misstated:0, step:0, other:0, total:0 };
           for (const r of rows) {
             const o = r.outcome ?? r.o;
-            const isStep = !!(r.step ?? r.s);
-            const k = ['open','known','warmup','pending','misstated','step'].includes(o) ? o : (isStep ? 'step' : 'other');
+            const k = ['open','known','warmup','pending','misstated','step'].includes(o) ? o : ((r.step ?? r.s) ? 'step' : 'other');
             cnt[k]++; cnt.total++;
           }
           let hist = [];
@@ -174,28 +173,22 @@ jobs:
           } catch (e) {}
           if (!Array.isArray(hist)) hist = [];
           hist = hist.filter(h => h && h.cut !== cutIso)
-            .concat([{ cut: cutIso, at: new Date().toISOString(), counts: cnt,
-              solvedToday: stats.solvedToday ?? null, claimsToday: stats.claimsToday ?? null }])
-            .sort((a,b) => String(a.cut).localeCompare(String(b.cut)));
-          if (hist.length > 500) hist = hist.slice(-500);
+            .concat([{ cut: cutIso, counts: cnt, solvedToday: stats.solvedToday ?? null, claimsToday: stats.claimsToday ?? null }])
+            .sort((a, b) => String(a.cut).localeCompare(String(b.cut)));
+          if (hist.length > 400) hist = hist.slice(-400);
           fs.writeFileSync('history.json', JSON.stringify(hist));
-          console.log('history точек', hist.length);
-          
+
           fs.writeFileSync('snapshot.json', JSON.stringify({
             fetched: new Date().toISOString(), cut: cutIso,
-            stats, byOutcome: solved.byOutcome || {}, count: solved.count || rows.length,
+            stats, count: solved.count || rows.length,
             prizes: [...pmap.values()].map(x => ({ id: x.id, title: String(x.title || '').slice(0, 160),
-              prize: x.prize, difficulty: x.difficulty, kind: x.kind, source: x.source })),
-            stepInfo, stepNote,
-            physics: { count: phRaw.count ?? phProblems.length, problems: phProblems, note: phNote },
-            biology: { count: bioRaw.count ?? bioProblems.length, problems: bioProblems, note: bioNote },
-            history: hist,
+              prize: x.prize, difficulty: x.difficulty, source: x.source })),
+            stepInfo, stepNote, physics, biology, cs, chemistry, history: hist,
             solved: rows.map(r => Object.assign({}, r, { title: String(r.title || '').slice(0, 120) }))
           }));
           fs.writeFileSync('cut.txt', cutIso);
           setOut('changed', 'true');
-          console.log('records', rows.length, 'целей', targets.size,
-            'с шагами', Object.values(stepInfo).filter(x => x.total > 0).length);
+          console.log('records', rows.length, 'целей', targets.size, 'история', hist.length);
           EOF
           node fetch.mjs
       - name: publish
